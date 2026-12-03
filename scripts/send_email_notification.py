@@ -58,13 +58,26 @@ def send_email(
     
     # Send email via Gmail SMTP
     try:
-        server = smtplib.SMTP('smtp.gmail.com', 587)
+        server = smtplib.SMTP('smtp.gmail.com', 587, timeout=30)
+        server.ehlo()
         server.starttls()
+        server.ehlo()
+        # Advertise only PLAIN so smtplib doesn't try CRAM-MD5/LOGIN first: Gmail
+        # drops the connection after the first rejected AUTH, which would hide the
+        # real 535 error behind "Connection unexpectedly closed".
+        server.esmtp_features['auth'] = 'PLAIN'
         server.login(from_email, app_password)
         server.send_message(msg)
         server.quit()
         print(f"✅ Email sent to {to_email}")
         return True
+    except smtplib.SMTPAuthenticationError as e:
+        print(
+            f"❌ Failed to send email: Gmail rejected the login ({e.smtp_code}). "
+            "GMAIL_APP_PASSWORD is invalid or revoked — create a new App Password "
+            "(https://myaccount.google.com/apppasswords) and update scripts/.env on the server."
+        )
+        return False
     except Exception as e:
         print(f"❌ Failed to send email: {e}")
         return False

@@ -3,6 +3,7 @@ NetCDF download utilities for WMS workers.
 Downloads NetCDF files from remote HTTP/FTP sources.
 """
 
+import datetime
 import os
 import tempfile
 import urllib.request
@@ -107,7 +108,8 @@ def iterate_files_in_periods(
     base_url: str,
     periods: List[tuple],
     hours: List[str] = None,
-    use_tracking: bool = True
+    use_tracking: bool = True,
+    since_date=None
 ):
     """
     Automatically discover and iterate .nc files in specified (year, month) periods.
@@ -119,6 +121,7 @@ def iterate_files_in_periods(
         periods: List of (year, month) tuples (e.g., [(2026, 3)])
         hours: Hour folders to check (default: ["00", "12"])
         use_tracking: Check PostgreSQL tracking (default: True)
+        since_date: Optional datetime.date; day folders older than this are skipped
     
     Yields:
         (filename, full_url, metadata) for unprocessed files only
@@ -177,6 +180,12 @@ def iterate_files_in_periods(
         print(f"   ✅ Found {len(days)} day(s)")
         
         for day in sorted(days):
+            if since_date is not None:
+                try:
+                    if datetime.date(year, month, int(day)) < since_date:
+                        continue
+                except ValueError:
+                    pass  # non-numeric folder name: don't filter
             day_url = f"{month_url}{day}/"
             
             for hour in hours:

@@ -147,7 +147,8 @@ def main():
             base_url=config.BASE_URL,
             periods=config.PERIODS_TO_PROCESS,
             hours=config.HOURS,
-            use_tracking=use_tracking and not force_reprocess
+            use_tracking=use_tracking and not force_reprocess,
+            since_date=config.SINCE_DATE
         ):
             source_url = metadata['source_url']
             files_to_process.append((filename, file_url, source_url))
