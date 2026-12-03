@@ -40,8 +40,25 @@ GEOSERVER_DATA_DIR = env("GEOSERVER_DATA_DIR", "/opt/geoserver/data/geoserver_da
 # URL download settings (auto-discovery)
 BASE_URL = env("BASE_URL", "https://jeodpp.jrc.ec.europa.eu/ftp/jrc-opendata/FLOODS/sea_level_forecasts/probabilistic_data_driven/medium_term_forecasts/")
 HOURS = ["00", "12"]  # Hour subfolders to check
-# Dynamic: automatically use current year + current month (no hardcoding needed)
-PERIODS_TO_PROCESS = [(datetime.date.today().year, datetime.date.today().month)]
+# Rolling look-back window (default 14 days). JRC publishes files with a delay
+# (the 12:00 run of the last day of a month appears in the next month), so
+# scanning only the current calendar month misses them. Already-processed files
+# are skipped via the tracking DB, so a wider window is safe.
+LOOKBACK_DAYS = int(env("LOOKBACK_DAYS", "14"))
+SINCE_DATE = datetime.date.today() - datetime.timedelta(days=LOOKBACK_DAYS)
+
+
+def _periods_between(start: datetime.date, end: datetime.date) -> list[tuple[int, int]]:
+    """All (year, month) pairs touched by [start, end], oldest first."""
+    periods = []
+    y, m = start.year, start.month
+    while (y, m) <= (end.year, end.month):
+        periods.append((y, m))
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return periods
+
+
+PERIODS_TO_PROCESS = _periods_between(SINCE_DATE, datetime.date.today())
 USE_URL_DOWNLOAD = env("USE_URL_DOWNLOAD", "true").lower() == "true"
 AUTO_CLEANUP = env("AUTO_CLEANUP", "true").lower() == "true"  # Cleanup geoserver_ready after each file
 
