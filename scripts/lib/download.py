@@ -234,70 +234,139 @@ def iterate_files_in_periods(
 
 
 
+DOWNLOAD_WORKERS = int(os.environ.get("DOWNLOAD_WORKERS", "16"))
+_SEG_SIZE = 64 * 1024 * 1024   # 64 MiB byte-range segments
+_CHUNK = 1024 * 1024
+
+
+def _remote_size(url: str) -> tuple[int, bool]:
+    """Return (Content-Length, supports_byte_ranges) via HEAD, with retries."""
+    import time
+    import requests
+
+    last = None
+    for attempt in range(5):
+        try:
+            # Preferred: 1-byte range GET -> "Content-Range: bytes 0-0/<size>".
+            # (JRC's HEAD responses are sometimes very slow / time out.)
+            with requests.get(url, headers={"Range": "bytes=0-0"}, stream=True,
+                              timeout=(30, 60), allow_redirects=True) as r:
+                cr = r.headers.get("Content-Range", "")
+                if r.status_code == 206 and "/" in cr and cr.rsplit("/", 1)[1].isdigit():
+                    return int(cr.rsplit("/", 1)[1]), True
+                if r.status_code == 200 and "Content-Length" in r.headers:
+                    return int(r.headers["Content-Length"]), False
+            r = requests.head(url, timeout=30, allow_redirects=True)
+            if r.status_code == 200 and "Content-Length" in r.headers:
+                ranges = r.headers.get("Accept-Ranges", "").lower() == "bytes"
+                return int(r.headers["Content-Length"]), ranges
+            last = f"HTTP {r.status_code}"
+        except requests.RequestException as e:
+            last = e
+        time.sleep(5 * (attempt + 1))
+    raise RuntimeError(f"cannot get size of {url}: {last}")
+
+
+def _download_single_stream(url: str, local_path: str, size: int) -> None:
+    import requests
+
+    with requests.get(url, stream=True, timeout=(30, 120)) as r:
+        r.raise_for_status()
+        with open(local_path, "wb") as f:
+            for chunk in r.iter_content(_CHUNK):
+                if chunk:
+                    f.write(chunk)
+
+
+def _download_segmented(url: str, local_path: str, size: int, workers: int) -> None:
+    """Parallel byte-range download (much faster than one stream from JRC)."""
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    import requests
+
+    with open(local_path, "wb") as f:
+        f.truncate(size)
+
+    segs = [(s, min(s + _SEG_SIZE, size) - 1) for s in range(0, size, _SEG_SIZE)]
+    lock = threading.Lock()
+    stats = {"bytes": 0, "done": 0}
+    t0 = time.time()
+
+    def fetch(seg):
+        start, end = seg
+        last = None
+        for attempt in range(1, 21):
+            try:
+                with requests.get(url, headers={"Range": f"bytes={start}-{end}"},
+                                  stream=True, timeout=(30, 60)) as r:
+                    if r.status_code != 206:
+                        raise RuntimeError(f"HTTP {r.status_code}")
+                    pos = start
+                    fd = os.open(local_path, os.O_WRONLY)
+                    try:
+                        for chunk in r.iter_content(_CHUNK):
+                            if chunk:
+                                os.pwrite(fd, chunk, pos)
+                                pos += len(chunk)
+                    finally:
+                        os.close(fd)
+                if pos != end + 1:
+                    raise RuntimeError(f"short segment {pos - start}/{end + 1 - start}")
+                with lock:
+                    stats["bytes"] += end + 1 - start
+                    stats["done"] += 1
+                    if stats["done"] % 20 == 0 or stats["done"] == len(segs):
+                        mib = stats["bytes"] / 1048576
+                        print(f"   📥 {stats['done']}/{len(segs)} segments, "
+                              f"{mib:,.0f} MiB, {mib / max(time.time() - t0, 1):.1f} MiB/s", flush=True)
+                return
+            except Exception as e:  # retry the whole segment
+                last = e
+                time.sleep(min(30, 2 * attempt))
+        raise RuntimeError(f"segment {start}-{end} failed: {last}")
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        list(ex.map(fetch, segs))   # re-raises the first segment failure
+
+
 def download_nc_file(url: str, local_path: str) -> bool:
     """
-    Download a NetCDF file from URL to local path with progress bar.
-    
-    Args:
-        url: Full URL to .nc file
-        local_path: Local filesystem path to save file
-        
+    Download a NetCDF file from URL to local path.
+
+    Uses parallel HTTP byte-range requests (DOWNLOAD_WORKERS threads, default 16)
+    when the server supports them, else a single stream. The final size is
+    verified against Content-Length, so a truncated download is reported as a
+    failure instead of being handed to the workers (-> HDF errors).
+
     Returns:
         True if successful, False otherwise
     """
+    filename = os.path.basename(local_path)
     try:
-        import sys
-        from tqdm import tqdm
-        
-        # Get file size
-        req = urllib.request.Request(url, method='HEAD')
-        with urllib.request.urlopen(req, timeout=30) as response:
-            file_size = int(response.headers.get('Content-Length', 0))
-        
-        # Download with progress bar
-        filename = os.path.basename(url)
-        
-        with urllib.request.urlopen(url, timeout=120) as response:
-            with open(local_path, 'wb') as f:
-                with tqdm(
-                    total=file_size,
-                    unit='B',
-                    unit_scale=True,
-                    unit_divisor=1024,
-                    desc=f"📥 {filename}",
-                    ncols=80,
-                    file=sys.stdout,
-                    leave=False
-                ) as pbar:
-                    chunk_size = 8192
-                    while True:
-                        chunk = response.read(chunk_size)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                        pbar.update(len(chunk))
-        
-        print(f"✅ {filename}")
+        import time
+
+        size, ranges = _remote_size(url)
+        mode = f"{DOWNLOAD_WORKERS} parallel segments" if ranges and DOWNLOAD_WORKERS > 1 else "single stream"
+        print(f"📥 {filename}: {size / 1073741824:.1f} GiB, {mode}", flush=True)
+        t0 = time.time()
+
+        if ranges and DOWNLOAD_WORKERS > 1:
+            _download_segmented(url, local_path, size, DOWNLOAD_WORKERS)
+        else:
+            _download_single_stream(url, local_path, size)
+
+        got = os.path.getsize(local_path)
+        if got != size:
+            raise RuntimeError(f"size mismatch: got {got}, expected {size}")
+
+        print(f"✅ {filename} ({size / 1048576 / max(time.time() - t0, 1):.1f} MiB/s)", flush=True)
         return True
-        
-    except ImportError:
-        # Fallback without progress bar if tqdm not installed
-        print(f"  Downloading: {os.path.basename(url)} (install tqdm for progress bar)...")
-        
-        with urllib.request.urlopen(url, timeout=120) as response:
-            with open(local_path, 'wb') as f:
-                chunk_size = 8192
-                while True:
-                    chunk = response.read(chunk_size)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-        
-        print(f"  ✓ Downloaded: {os.path.basename(local_path)}")
-        return True
-        
+
     except Exception as e:
         print(f"  ✗ Download failed: {e}")
+        if os.path.exists(local_path):
+            os.remove(local_path)
         return False
 
 
