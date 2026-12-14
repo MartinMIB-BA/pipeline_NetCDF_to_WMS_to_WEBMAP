@@ -58,6 +58,28 @@ class DirectoryListParser(HTMLParser):
                             self.items.append(item_name)
 
 
+def _fetch_listing(url: str, attempts: int = 4) -> str:
+    """
+    GET a directory listing, retrying transient errors (timeouts, 5xx).
+    A 404 is raised immediately (missing folder is normal, e.g. a skipped run);
+    without retries a short JRC hiccup looked like "nothing new".
+    """
+    import time
+    import urllib.error
+
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=30) as response:
+                return response.read().decode('utf-8')
+        except urllib.error.HTTPError as e:
+            if e.code == 404 or attempt == attempts:
+                raise
+        except Exception:
+            if attempt == attempts:
+                raise
+        time.sleep(10 * attempt)
+
+
 def list_remote_nc_files(base_url: str) -> List[str]:
     """
     List all .nc files from a remote directory.
@@ -69,9 +91,8 @@ def list_remote_nc_files(base_url: str) -> List[str]:
         List of .nc filenames
     """
     try:
-        with urllib.request.urlopen(base_url, timeout=30) as response:
-            html = response.read().decode('utf-8')
-            
+        html = _fetch_listing(base_url)
+
         parser = DirectoryListParser(filter_extension='.nc')
         parser.feed(html)
         
@@ -92,15 +113,16 @@ def list_remote_folders(url: str) -> List[str]:
         List of folder names (without trailing /)
     """
     try:
-        with urllib.request.urlopen(url, timeout=30) as response:
-            html = response.read().decode('utf-8')
-            
+        html = _fetch_listing(url)
+
         parser = DirectoryListParser(folders_only=True)
         parser.feed(html)
-        
+
         return parser.items
-    except Exception:
-        # 404 or other errors - return empty list
+    except Exception as e:
+        # 404 (folder not published yet) or persistent error - return empty list
+        if not (hasattr(e, "code") and e.code == 404):
+            print(f"Warning: Could not list folders from {url}: {e}")
         return []
 
 
