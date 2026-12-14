@@ -1,9 +1,14 @@
 
-# WMS processing + GWC tile seeding (combined) — runs at 8:00, 13:00, 20:00 UTC
+# WMS processing + GWC tile seeding (combined) — runs at 2:00, 6:00, 10:00, 14:00, 18:00, 22:00 UTC
 # Sends ONE email per run with combined log (WMS output + seed output)
-0 8  * * * cd /opt/geoserver/scripts && bash run_wms_and_seed.sh /opt/geoserver/logs/wms_8am.log  "8am"  >> /opt/geoserver/logs/cron.log 2>&1
-0 13 * * * cd /opt/geoserver/scripts && bash run_wms_and_seed.sh /opt/geoserver/logs/wms_2pm.log  "2pm"  >> /opt/geoserver/logs/cron.log 2>&1
-0 20 * * * cd /opt/geoserver/scripts && bash run_wms_and_seed.sh /opt/geoserver/logs/wms_8pm.log  "8pm"  >> /opt/geoserver/logs/cron.log 2>&1
+# flock -n: if the previous run is still going (e.g. big backlog), this run is skipped
+# instead of overlapping (overlapping runs wipe each other's temp/output dirs).
+0 2  * * * cd /opt/geoserver/scripts && flock -n /tmp/wms_pipeline.lock bash run_wms_and_seed.sh /opt/geoserver/logs/wms_2amUTC.log  "2am"  >> /opt/geoserver/logs/cron.log 2>&1
+0 6  * * * cd /opt/geoserver/scripts && flock -n /tmp/wms_pipeline.lock bash run_wms_and_seed.sh /opt/geoserver/logs/wms_6amUTC.log  "6am"  >> /opt/geoserver/logs/cron.log 2>&1
+0 10 * * * cd /opt/geoserver/scripts && flock -n /tmp/wms_pipeline.lock bash run_wms_and_seed.sh /opt/geoserver/logs/wms_10pmUTC.log  "10pm"  >> /opt/geoserver/logs/cron.log 2>&1
+0 14 * * * cd /opt/geoserver/scripts && flock -n /tmp/wms_pipeline.lock bash run_wms_and_seed.sh /opt/geoserver/logs/wms_14pmUTC.log  "14pm"  >> /opt/geoserver/logs/cron.log 2>&1
+0 18 * * * cd /opt/geoserver/scripts && flock -n /tmp/wms_pipeline.lock bash run_wms_and_seed.sh /opt/geoserver/logs/wms_18pmUTC.log  "18pm"  >> /opt/geoserver/logs/cron.log 2>&1
+0 22 * * * cd /opt/geoserver/scripts && flock -n /tmp/wms_pipeline.lock bash run_wms_and_seed.sh /opt/geoserver/logs/wms_22pmUTC.log  "22pm"  >> /opt/geoserver/logs/cron.log 2>&1
 
 # Storage monitoring
 0 9  * * * cd /opt/geoserver/scripts && bash monitor_storage.sh >> /opt/geoserver/logs/storage_monitor.log 2>&1

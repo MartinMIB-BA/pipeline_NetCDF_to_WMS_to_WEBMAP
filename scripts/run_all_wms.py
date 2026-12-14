@@ -47,32 +47,35 @@ def print_stats():
 def process_single_file(nc_path: str, worker_module: str, extra_args: list) -> bool:
     """
     Process a single NetCDF file with specified worker.
-    
+
     Args:
         nc_path: Path to NetCDF file
         worker_module: Worker module name (e.g., 'workers.static_wms')
         extra_args: Extra arguments for worker
-        
+
     Returns:
         True if successful, False otherwise
     """
     # Create temp input dir with just this file
     temp_input = tempfile.mkdtemp(prefix="wms_single_")
-    
+
     try:
-        # Copy NC file to temp input
         filename = os.path.basename(nc_path)
         temp_nc = os.path.join(temp_input, filename)
-        shutil.copy2(nc_path, temp_nc)
-        
+        # Symlink instead of copying the ~14 GB file for every worker
+        try:
+            os.symlink(os.path.abspath(nc_path), temp_nc)
+        except OSError:
+            shutil.copy2(nc_path, temp_nc)
+
         # Run worker on this single file
         cmd = [sys.executable, "-m", worker_module, "--input-dir", temp_input] + extra_args
         result = subprocess.run(cmd, check=False)
-        
+
         return result.returncode == 0
-        
+
     finally:
-        # Cleanup temp input
+        # Removes the symlink only, never the source file
         if os.path.exists(temp_input):
             shutil.rmtree(temp_input)
 
@@ -162,6 +165,15 @@ def main():
         print(f"\n📂 Using local NetCDF files from: {config.INPUT_DIR}")
         nc_files = sorted([f for f in os.listdir(config.INPUT_DIR) if f.endswith('.nc')])
         files_to_process = [(f, None, None) for f in nc_files]
+        if use_tracking and not force_reprocess:
+            # Skip files that already finished successfully (makes re-runs resumable)
+            todo = []
+            for f, _, _ in files_to_process:
+                if tracking.is_file_processed(f, parse_timestamp_from_filename(f)):
+                    print(f"   ⏭️  Already processed, skipping: {f}")
+                else:
+                    todo.append((f, None, None))
+            files_to_process = todo
     
     # Build common arguments for workers
     extra_args = []
@@ -206,30 +218,37 @@ def main():
                     raise Exception("Download failed")
             else:
                 temp_nc = os.path.join(config.INPUT_DIR, filename)
+                # Local file: register it in tracking so the status updates below
+                # (UPDATE ... WHERE filename=...) have a row to act on.
+                if use_tracking:
+                    timestamp = parse_timestamp_from_filename(filename)
+                    tracking.mark_file_downloading(
+                        filename, timestamp, None, os.path.getsize(temp_nc))
             
-            # Process with each worker
-            print(f"\n2️⃣  Processing through workers...")
-            
+            # Workers run SEQUENTIALLY on purpose: running them in parallel makes
+            # concurrent GeoServer REST uploads/reharvests time out (tested 2026-12-14).
+            print(f"\n2⃣  Processing through workers...")
+
             all_success = True
             for worker_name, worker_module in workers:
                 print(f"\n   → {worker_name}...")
-                
+
                 if use_tracking:
                     tracking.mark_file_processing(filename, worker_name)
-                
+
                 success = process_single_file(temp_nc, worker_module, extra_args)
-                
+
                 if not success:
                     all_success = False
                     error_msg = f"Worker {worker_name} failed"
                     print(f"   ❌ {error_msg}")
-                    
+
                     if use_tracking:
                         tracking.mark_file_failed(filename, error_msg)
                     break
                 else:
                     print(f"   ✅ {worker_name} complete")
-            
+
             if all_success:
                 print(f"\n3️⃣  ✅ Upload complete!")
                 
